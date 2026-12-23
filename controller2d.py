@@ -7,6 +7,20 @@
 import cutils
 import numpy as np
 
+# Speed controller (PID)
+KP = 0.40
+KI = 0.05
+KD = 0.10
+INTEGRAL_LIMIT = 20.0      # 1 / KI, so the I term alone can reach full throttle
+D_TIME_CONSTANT = 0.13     # s, low-pass filter on the D term
+
+# Steering controller (Stanley)
+FRONT_AXLE_OFFSET = 1.5    # m, from the center of the car to the front axle
+K_STANLEY = 2.5
+K_SOFT = 1.0               # m/s, limits the cross-track term at low speed
+MAX_STEER = 1.22           # rad
+MAX_STEER_RATE = 3.0       # rad/s
+
 class Controller2D(object):
     def __init__(self, waypoints):
         self.vars                = cutils.CUtils()
@@ -21,12 +35,16 @@ class Controller2D(object):
         self._set_throttle       = 0
         self._set_brake          = 0
         self._set_steer          = 0
-        self._waypoints          = waypoints
+        self._waypoints          = np.asarray(waypoints, dtype=float)
         self._conv_rad_to_steer  = 180.0 / 70.0 / np.pi
         self._pi                 = np.pi
         self._2pi                = 2.0 * np.pi
 
     def update_values(self, x, y, yaw, speed, timestamp, frame):
+        # Ignore a measurement that is not a number. One NaN would otherwise
+        # stay in the stored integral and steering angle for good.
+        if not np.all(np.isfinite([x, y, yaw, speed, timestamp])):
+            return
         self._current_x         = x
         self._current_y         = y
         self._current_yaw       = yaw
@@ -37,24 +55,13 @@ class Controller2D(object):
             self._start_control_loop = True
 
     def update_desired_speed(self):
-        min_idx       = 0
-        min_dist      = float("inf")
-        desired_speed = 0
-        for i in range(len(self._waypoints)):
-            dist = np.linalg.norm(np.array([
-                    self._waypoints[i][0] - self._current_x,
-                    self._waypoints[i][1] - self._current_y]))
-            if dist < min_dist:
-                min_dist = dist
-                min_idx = i
-        if min_idx < len(self._waypoints)-1:
-            desired_speed = self._waypoints[min_idx][2]
-        else:
-            desired_speed = self._waypoints[-1][2]
-        self._desired_speed = desired_speed
+        # Target speed of the waypoint closest to the car
+        dx = self._waypoints[:, 0] - self._current_x
+        dy = self._waypoints[:, 1] - self._current_y
+        self._desired_speed = self._waypoints[np.argmin(dx**2 + dy**2), 2]
 
     def update_waypoints(self, new_waypoints):
-        self._waypoints = new_waypoints
+        self._waypoints = np.asarray(new_waypoints, dtype=float)
 
     def get_commands(self):
         return self._set_throttle, self._set_steer, self._set_brake
@@ -115,8 +122,9 @@ class Controller2D(object):
         """
         self.vars.create_var('v_previous', 0.0)
         self.vars.create_var('t_previous', 0.0)
-        self.vars.create_var('speed_error_previous', 0.0)
+        self.vars.create_var('speed_error_previous', v_desired - v)
         self.vars.create_var('speed_error_integral', 0.0)
+        self.vars.create_var('speed_error_rate', 0.0)
         self.vars.create_var('steer_previous', 0.0)
 
         # Skip the first frame to store previous values properly
@@ -165,25 +173,25 @@ class Controller2D(object):
             """
             dt = t - self.vars.t_previous
             if dt <= 0.0:
-                dt = 1e-3
+                # No new time step: keep the last commands and stored values
+                self.vars.t_previous = t
+                return
 
             speed_error = v_desired - v
             self.vars.speed_error_integral += speed_error * dt
             self.vars.speed_error_integral = np.clip(
-                self.vars.speed_error_integral, -10.0, 10.0
+                self.vars.speed_error_integral, -INTEGRAL_LIMIT, INTEGRAL_LIMIT
             )
-            speed_error_rate = (
-                speed_error - self.vars.speed_error_previous
-            ) / dt
-
-            kp = 0.40
-            ki = 0.05
-            kd = 0.10
+            raw_rate = (speed_error - self.vars.speed_error_previous) / dt
+            self.vars.speed_error_rate += (
+                dt / (D_TIME_CONSTANT + dt)
+                * (raw_rate - self.vars.speed_error_rate)
+            )
 
             accel_command = (
-                kp * speed_error
-                + ki * self.vars.speed_error_integral
-                + kd * speed_error_rate
+                KP * speed_error
+                + KI * self.vars.speed_error_integral
+                + KD * self.vars.speed_error_rate
             )
 
             if v_desired < 0.1:
@@ -211,9 +219,8 @@ class Controller2D(object):
 
                 # Track the path using the front axle to reduce steady-state
                 # cross-track error in the steering controller.
-                front_axle_offset = 1.5
-                front_x = x + front_axle_offset * np.cos(yaw)
-                front_y = y + front_axle_offset * np.sin(yaw)
+                front_x = x + FRONT_AXLE_OFFSET * np.cos(yaw)
+                front_y = y + FRONT_AXLE_OFFSET * np.sin(yaw)
 
                 dx = waypoints_np[:, 0] - front_x
                 dy = waypoints_np[:, 1] - front_y
@@ -252,16 +259,14 @@ class Controller2D(object):
                     path_dx * error_dy - path_dy * error_dx
                 ) / segment_norm
 
-                k_stanley = 2.5
-                k_soft = 1.0
                 cross_track_term = np.arctan2(
-                    k_stanley * cross_track_error, v + k_soft
+                    K_STANLEY * cross_track_error, v + K_SOFT
                 )
 
                 steer_command = heading_error + cross_track_term
-                steer_command = np.clip(steer_command, -1.22, 1.22)
+                steer_command = np.clip(steer_command, -MAX_STEER, MAX_STEER)
 
-                max_steer_step = 0.10
+                max_steer_step = MAX_STEER_RATE * dt
                 steer_delta = steer_command - self.vars.steer_previous
                 steer_delta = np.clip(steer_delta, -max_steer_step, max_steer_step)
                 steer_output = self.vars.steer_previous + steer_delta
