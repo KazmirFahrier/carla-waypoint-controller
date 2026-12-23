@@ -27,7 +27,7 @@ python3 -m pytest
 You need the course's build of CARLA 0.8, which includes the RaceTrack map.
 
 1. Put this repository in a folder inside CARLA's `PythonClient` folder. `module_7.py` loads the `carla` package and the course's `live_plotter.py` from `PythonClient`.
-2. Install the CARLA client's own packages from `PythonClient/requirements.txt`. That client needs Python 3.5 or 3.6.
+2. Install the CARLA client's own packages from the `requirements.txt` that came with the simulator. In the course's download it is in the main `CarlaSimulator` folder. In the public CARLA 0.8.4 release it is in `PythonClient`. The client needs Python 3.5 or 3.6.
 3. Start the simulator with a fixed time step, here 30 frames per second. On Windows, use `CarlaUE4.exe` instead of `./CarlaUE4.sh`.
 
    ```bash
